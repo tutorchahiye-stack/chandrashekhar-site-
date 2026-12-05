@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { BLOG_POSTS } from "../src/blogData.mjs";
-import { configured, deleteMedia, getOne, mediaPath, setContent, triggerDeploy, uploadMedia } from "../server/supabase.mjs";
+import { configured, deleteMedia, deletePost, ensurePostRows, getOne, getPost, listPosts, mediaPath, savePost, setContent, triggerDeploy, uploadMedia } from "../server/supabase.mjs";
 import { syncLive } from "../server/live.mjs";
 
 const MAX_BODY = 4.4 * 1024 * 1024; // Vercel functions accept at most 4.5 MB per request
@@ -184,6 +184,12 @@ async function dropCoverIfUnused(url, remainingPosts) {
 }
 
 const defaultPosts = () => BLOG_POSTS.map((post) => ({ status: "published", ...post }));
+/* Admin post list (no article text). The first call on a database still using the old single "posts" row moves it to one row per post. */
+let postRowsReady = false;
+async function postList() {
+  if (!postRowsReady) { await ensurePostRows(defaultPosts()); postRowsReady = true; }
+  return listPosts();
+}
 const defaultSettings = () => { try { return JSON.parse(fs.readFileSync(path.join(process.cwd(), "src", "siteSettings.json"), "utf8")); } catch { return { siteTitle: "", metaDescription: "", whatsapp: "", phones: [], email: "", office: "", socials: [] }; } };
 
 /* ---------- routes ---------- */
@@ -227,14 +233,18 @@ async function route(req, res, url) {
 
   /* Every change: refresh the public copy (live on the website within seconds) and, in parallel, start the Vercel rebuild
      that refreshes the static pages search engines read. */
-  const publish = async () => {
-    const [, state] = await Promise.all([syncLive({ posts: defaultPosts(), settings: defaultSettings() }), triggerDeploy()]);
+  const publish = async (slugs = []) => { // slugs: posts whose public copy changed
+    const [, state] = await Promise.all([syncLive({ posts: defaultPosts(), settings: defaultSettings() }, slugs), triggerDeploy()]);
     return state === "failed" ? "Saved and live on the website. The search-engine copy could not be refreshed: check DEPLOY_HOOK_URL."
       : state === "not-configured" ? "Saved and live on the website. Add DEPLOY_HOOK_URL in Vercel so search engines get the update too."
       : "Saved. Live on the website now.";
   };
 
-  if (method === "GET" && pathname === "/api/posts") return sendJson(res, 200, { posts: (await getOne("posts")) || defaultPosts() });
+  if (method === "GET" && pathname === "/api/posts") {
+    const slug = url.searchParams.get("slug");
+    if (slug) { const post = await getPost(slug); return post ? sendJson(res, 200, { post }) : sendJson(res, 404, { error: "Post not found." }); }
+    return sendJson(res, 200, { posts: await postList() });
+  }
   if (method === "GET" && pathname === "/api/settings") return sendJson(res, 200, { settings: (await getOne("settings")) || defaultSettings() });
 
   if (method === "PUT" && pathname === "/api/settings") {
@@ -299,7 +309,7 @@ async function route(req, res, url) {
     return sendJson(res, 200, { ok: true, output: await publish() });
   }
 
-  if (method === "POST" && pathname === "/api/rebuild") return sendJson(res, 200, { output: await publish() });
+  if (method === "POST" && pathname === "/api/rebuild") return sendJson(res, 200, { output: await publish(null) });
 
   if (method === "GET" && pathname === "/api/hero") return sendJson(res, 200, { url: (await getOne("hero"))?.url || "/assets/gallery/dd61.webp" });
 
@@ -358,30 +368,32 @@ async function route(req, res, url) {
     return sendJson(res, 200, { ok: true, output: await publish() });
   }
 
+  /* Posts: each one is its own row, so a save sends and stores only that post; lists carry no article text. */
   if (method === "POST" && pathname === "/api/posts") {
-    const posts = (await getOne("posts")) || defaultPosts();
+    const posts = await postList();
     const post = validatePost(await readJson(req), posts);
-    const next = [post, ...posts];
-    await setContent("posts", next);
-    return sendJson(res, 201, { post, posts: next, output: await publish() });
+    await savePost(post);
+    const output = await publish([post.slug]);
+    return sendJson(res, 201, { post, posts: await listPosts(), output });
   }
 
   const postSlug = /^\/api\/posts\/([a-z0-9-]+)$/.exec(pathname)?.[1] || (pathname === "/api/posts" ? url.searchParams.get("slug") : null);
   if (postSlug && (method === "PUT" || method === "DELETE")) {
-    const posts = (await getOne("posts")) || defaultPosts();
-    const existing = posts.find((post) => post.slug === postSlug);
+    const posts = await postList();
+    const existing = await getPost(postSlug);
     if (!existing) return sendJson(res, 404, { error: "Post not found." });
+    const others = posts.filter((post) => post.slug !== existing.slug);
     if (method === "DELETE") {
-      const remaining = posts.filter((post) => post.slug !== existing.slug);
-      await setContent("posts", remaining);
-      await dropCoverIfUnused(existing.cover, remaining);
-      return sendJson(res, 200, { ok: true, posts: remaining, output: await publish() });
+      await deletePost(existing.slug);
+      await dropCoverIfUnused(existing.cover, others);
+      return sendJson(res, 200, { ok: true, posts: others, output: await publish([]) });
     }
     const updated = validatePost(await readJson(req), posts, existing);
-    const next = posts.map((post) => post.slug === existing.slug ? updated : post);
-    await setContent("posts", next);
-    if (existing.cover !== updated.cover) await dropCoverIfUnused(existing.cover, next);
-    return sendJson(res, 200, { post: updated, posts: next, output: await publish() });
+    await savePost(updated);
+    if (updated.slug !== existing.slug) await deletePost(existing.slug);
+    if (existing.cover !== updated.cover) await dropCoverIfUnused(existing.cover, [...others, updated]);
+    const output = await publish([updated.slug]);
+    return sendJson(res, 200, { post: updated, posts: await listPosts(), output });
   }
 
   return sendJson(res, 404, { error: "API route not found." });

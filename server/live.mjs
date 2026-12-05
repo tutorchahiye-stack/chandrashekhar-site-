@@ -23,12 +23,15 @@ export function publicView(content, fallback = {}) {
   };
 }
 
-/* Rewrites the public rows from the current content. Four small requests at most. */
-export async function syncLive(fallback = {}) {
+/* Rewrites the public rows from the current content. Four small requests at most.
+   `slugs`: the posts that changed, so only their public rows are rewritten ([] for a change that touches no post).
+   Leave it out to rewrite every post (seed, rebuild). */
+export async function syncLive(fallback = {}, slugs = null) {
   const view = publicView(await getContent(), fallback);
   const { articles, ...summary } = view;
   const wanted = new Set(articles.map((p) => "post:" + p.slug));
-  await setMany([["public", summary], ...articles.map((p) => ["post:" + p.slug, p])]);
+  const changed = slugs ? articles.filter((p) => slugs.includes(p.slug)) : articles;
+  await setMany([["public", summary], ...changed.map((p) => ["post:" + p.slug, p])]);
   const stale = (await listKeys("post:")).filter((k) => !wanted.has(k));
   await deleteKeys(stale);
   return summary.rev;

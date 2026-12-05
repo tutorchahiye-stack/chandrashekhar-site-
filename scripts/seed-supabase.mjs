@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { BLOG_POSTS } from "../src/blogData.mjs";
 import sharp from "sharp";
-import { configured, getContent, getOne, publicUrl, setContent, uploadMedia } from "../server/supabase.mjs";
+import { configured, ensurePostRows, getContent, getOne, publicUrl, savePosts, setContent, uploadMedia } from "../server/supabase.mjs";
 import { syncLive } from "../server/live.mjs";
 
 if (!configured()) { console.error("Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY first (see .env.example)."); process.exit(1); }
@@ -18,6 +18,7 @@ let existing;
 try { existing = await getContent(); }
 catch (error) { console.error(error.message + "\nHave you run supabase/schema.sql in the Supabase SQL Editor?"); process.exit(1); }
 const want = (key) => force || existing[key] === undefined;
+const hadPosts = existing.posts !== undefined; // read before anything is written
 
 if (want("settings")) {
   await setContent("settings", JSON.parse(fs.readFileSync("src/siteSettings.json", "utf8")));
@@ -67,7 +68,7 @@ for (const [key, prefix, folder] of [["hero", "hero", "hero"], ["ytthumb", "yt-t
   if (made) { await setContent("gallery", gallery); console.log("thumbnails: " + made + " created"); }
 }
 
-if (want("posts")) {
+if (force || !hadPosts) {
   const posts = [];
   for (const post of BLOG_POSTS) {
     let cover = post.cover || "";
@@ -76,10 +77,12 @@ if (want("posts")) {
       const file = `blog/${path.basename(localCover)}`;
       cover = await uploadMedia(file, fs.readFileSync(localCover), mime(localCover));
     }
-    posts.push({ status: "published", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...post, cover });
+    posts.push({ status: "published", ...post, cover });
   }
-  await setContent("posts", posts);
-  console.log(`posts: ${posts.length} saved`);
+  await savePosts(posts); // one row per post, first post = newest
+  console.log(`posts: ${posts.length} saved (one row each)`);
+} else {
+  await ensurePostRows([]); // an old single "posts" row is moved to one row per post; otherwise nothing changes
 }
 
 await syncLive();

@@ -30,10 +30,53 @@ async function call(method, route, { headers, body } = {}) {
   return response;
 }
 
-/* The editable content rows. Leaves out the private "admin" row (sign-in hash) and the public copies ("public", "post:<slug>"). */
+/* Blog posts: one private row per post, "article:<slug>" (drafts included), so a save reads and writes one post, not all of them.
+   The "posts" row only marks that this layout is in use ({ perRow: true }); before that it held every post in one array. */
+export const ARTICLE = "article:";
+const byNewest = (a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
+
+/* The editable content rows. Leaves out the private "admin" row (sign-in hash) and the public copies ("public", "post:<slug>").
+   `posts` is the full list of posts, newest first. */
 export async function getContent() {
   const rows = await (await call("GET", "/rest/v1/site_content?select=key,value&key=neq.admin&key=neq.public&key=not.like.post:*")).json();
-  return Object.fromEntries(rows.map((row) => [row.key, row.value]));
+  const content = {}, articles = [];
+  for (const row of rows) row.key.startsWith(ARTICLE) ? articles.push(row.value) : (content[row.key] = row.value);
+  if (articles.length || content.posts?.perRow) content.posts = articles.sort(byNewest);
+  return content;
+}
+
+/* Post list for the admin without the article text, newest first (stays small however many posts there are). */
+const SUMMARY = ["slug", "title", "category", "date", "excerpt", "cover", "status", "createdAt", "updatedAt"];
+export async function listPosts() {
+  const select = SUMMARY.map((f) => `${f}:value->>${f}`).join(",");
+  const rows = await (await call("GET", `/rest/v1/site_content?select=${select}&key=like.${ARTICLE}*&order=value->>createdAt.desc`)).json();
+  return rows.map((row) => Object.fromEntries(SUMMARY.map((f) => [f, row[f] ?? ""])));
+}
+
+export const getPost = (slug) => getOne(ARTICLE + slug);
+export const savePost = (post) => setContent(ARTICLE + post.slug, post);
+export const deletePost = (slug) => deleteKeys([ARTICLE + slug]);
+
+/* Writes a whole list of posts as one row each (first = newest; createdAt is nudged by milliseconds where needed so the order holds)
+   and marks the per-row layout as in use. Used by the seed and to move an old single "posts" row over. */
+export async function savePosts(list) {
+  let previous = Infinity;
+  const entries = list.map((post) => {
+    const own = Date.parse(post.createdAt || "");
+    const time = Math.min(Number.isNaN(own) ? Date.now() : own, previous - 1);
+    previous = time;
+    const createdAt = new Date(time).toISOString();
+    return [ARTICLE + post.slug, { status: "published", ...post, createdAt, updatedAt: post.updatedAt || createdAt }];
+  });
+  await setMany(entries);
+  await setContent("posts", { perRow: true });
+}
+
+/* First use: moves posts kept in the old single "posts" row (or, on an empty database, the repository's posts) into one row each. */
+export async function ensurePostRows(defaults) {
+  const marker = await getOne("posts");
+  if (marker?.perRow) return;
+  await savePosts(Array.isArray(marker) ? marker : defaults);
 }
 
 export const supabaseUrl = () => baseUrl();

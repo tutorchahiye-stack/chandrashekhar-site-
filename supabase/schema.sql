@@ -1,5 +1,6 @@
 -- Run once in Supabase > SQL Editor > New query > Run.
--- One table holds all editable site content (blog posts, settings, gallery list, hero, YouTube thumbnail, admin sign-in).
+-- One table holds all editable site content: one row per blog post ("article:<slug>"), plus settings, gallery list, hero, logo,
+-- YouTube thumbnail and admin sign-in.
 -- Row Level Security is ON with no policies, so the public/anon key cannot read or write it.
 -- Only the server (secret key) can, via the Vercel admin API and the build.
 
@@ -10,6 +11,11 @@ create table if not exists public.site_content (
 );
 
 alter table public.site_content enable row level security;
+
+-- Newer Supabase projects no longer grant table access to the API roles automatically ("permission denied for table").
+-- The server key needs full access; the public key may only read, and the policy below limits it to the public copy.
+grant select, insert, update, delete on public.site_content to service_role;
+grant select on public.site_content to anon, authenticated;
 
 -- Storage bucket for photos (public so the website can show them). Safe to run if you already created it.
 insert into storage.buckets (id, name, public)

@@ -139,9 +139,12 @@ function blogList() {
   draw();
 }
 
-function blogEditor(slug) {
-  const post = slug === "new" ? null : posts.find((p) => p.slug === slug);
-  if (slug !== "new" && !post) { location.hash = "#/blog"; return; }
+async function blogEditor(slug) {
+  // The post list has no article text, so the full post is loaded when it is opened.
+  if (slug !== "new" && !posts.some((p) => p.slug === slug)) { location.hash = "#/blog"; return; }
+  if (slug !== "new") view.innerHTML = `<div class="empty">Loading post…</div>`;
+  const post = slug === "new" ? null : (await api(`/api/posts?slug=${encodeURIComponent(slug)}`)).post;
+  if (location.hash.split("/")[2] !== encodeURIComponent(slug)) return; // moved on while loading
   let slugTouched = Boolean(post);
   view.innerHTML = head(post ? "Edit post" : "New post", "", `<a class="btn ghost" href="#/blog">← All posts</a>`) + `
   <form id="pf" class="form" novalidate>
